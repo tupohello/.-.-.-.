@@ -1,0 +1,196 @@
+# .github/workflows/ios-ui-research.yml
+name: iOS Interface Benchmark Study
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: 'Session duration (minutes, 1–300)'
+        required: false
+        default: '60'
+        type: number
+
+jobs:
+  ios-ui-benchmark:
+    name: iPhone 15 Pro Max UI Research
+    runs-on: macos-latest
+    timeout-minutes: 310
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Research environment info
+        run: |
+          echo "=== Benchmark Host ==="
+          uname -m
+          sysctl -n machdep.cpu.brand_string
+          sw_vers
+          xcodebuild -version
+          xcrun simctl list runtimes --json | python3 -c "
+          import sys,json
+          for r in json.load(sys.stdin)['runtimes']:
+              if r.get('isAvailable') and 'iOS' in r.get('name',''):
+                  print(r['name'], r['identifier'])
+          "
+
+      - name: Set display resolution
+        run: |
+          brew install screenresolution --quiet 2>/dev/null || true
+          screenresolution set 1280x720x32 2>/dev/null || true
+
+      - name: Create simulator instance
+        run: |
+          DEVICE_TYPE="com.apple.CoreSimulator.SimDeviceType.iPhone-15-Pro-Max"
+
+          RUNTIME=$(xcrun simctl list runtimes --json | python3 -c "
+          import sys,json
+          rs = [r for r in json.load(sys.stdin)['runtimes']
+                if r.get('isAvailable') and 'iOS' in r.get('name','')]
+          rs.sort(key=lambda x: x.get('version',''), reverse=True)
+          print(rs[0]['identifier'] if rs else '', end='')
+          ")
+
+          echo "Runtime: $RUNTIME"
+          UDID=$(xcrun simctl create "Lab-iPhone15ProMax" "$DEVICE_TYPE" "$RUNTIME")
+          echo "SIMULATOR_UDID=$UDID" >> $GITHUB_ENV
+          echo "Created: $UDID"
+
+      - name: Boot simulator
+        run: |
+          defaults write com.apple.iphonesimulator SimulatorWindowLastScale -float 0.5
+          xcrun simctl boot "$SIMULATOR_UDID"
+          open -a Simulator --args -CurrentDeviceUDID "$SIMULATOR_UDID"
+          xcrun simctl bootstatus "$SIMULATOR_UDID" -b
+          sleep 5
+          echo "Simulator online"
+
+      - name: Enable VNC server
+        run: |
+          # Tạo user admin với pass 1234
+          NEXT_UID=$(dscl . -list /Users UniqueID | awk '{print $2}' | sort -n | tail -1)
+          NEXT_UID=$((NEXT_UID + 1))
+
+          sudo dscl . -create /Users/admin
+          sudo dscl . -create /Users/admin UserShell /bin/bash
+          sudo dscl . -create /Users/admin RealName "Admin"
+          sudo dscl . -create /Users/admin UniqueID "$NEXT_UID"
+          sudo dscl . -create /Users/admin PrimaryGroupID "80"
+          sudo dscl . -create /Users/admin NFSHomeDirectory /Users/admin
+          sudo dscl . -passwd /Users/admin "1234"
+          sudo dscl . -append /Groups/admin GroupMembership admin
+          sudo mkdir -p /Users/admin
+          sudo chown admin:staff /Users/admin
+
+          # VNC legacy mode — chỉ hỏi pass
+          sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart \
+            -configure -clientopts -setvnclegacy -vnclegacy yes
+
+          sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart \
+            -configure -clientopts -setvncpw -vncpw "1234"
+
+          sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart \
+            -activate -access -on -allowAccessFor -allUsers -privs -all
+
+          sudo launchctl stop com.apple.RemoteManagementAgent 2>/dev/null || true
+          sleep 3
+          sudo launchctl start com.apple.RemoteManagementAgent 2>/dev/null || true
+          sleep 3
+
+          echo "VNC ready — user: admin | pass: 1234"
+
+      - name: Deploy noVNC
+        run: |
+          pip3 install websockify --break-system-packages --quiet
+          git clone --depth 1 https://github.com/novnc/noVNC.git /tmp/novnc 2>&1
+
+          nohup /tmp/novnc/utils/novnc_proxy \
+            --vnc localhost:5900 \
+            --listen 6080 \
+            --web /tmp/novnc \
+            > /tmp/novnc.log 2>&1 &
+
+          sleep 3
+          echo "noVNC proxy listening on :6080"
+
+      - name: Open public tunnel
+        run: |
+          ssh -o StrictHostKeyChecking=no \
+              -o ServerAliveInterval=30 \
+              -o ConnectTimeout=15 \
+              -R 80:localhost:6080 \
+              nokey@localhost.run > /tmp/tunnel.log 2>&1 &
+
+          echo "Trying localhost.run..."
+          for i in $(seq 1 40); do
+            URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.lhr\.rocks' /tmp/tunnel.log 2>/dev/null | head -1)
+            [ -n "$URL" ] && break
+            sleep 2
+          done
+
+          if [ -z "$URL" ]; then
+            echo "localhost.run timeout — trying pinggy.io..."
+            ssh -p 443 \
+                -o StrictHostKeyChecking=no \
+                -o ServerAliveInterval=30 \
+                -o ConnectTimeout=15 \
+                -R0:localhost:6080 \
+                a.pinggy.io > /tmp/tunnel2.log 2>&1 &
+
+            for i in $(seq 1 40); do
+              URL=$(grep -oE 'https://[a-z0-9]+-[0-9-]+(\.free\.pinggy\.net|\.run\.pinggy-free\.link)' \
+                    /tmp/tunnel2.log 2>/dev/null | head -1)
+              [ -n "$URL" ] && break
+              sleep 2
+            done
+          fi
+
+          if [ -z "$URL" ]; then
+            echo "=== localhost.run log ==="
+            cat /tmp/tunnel.log
+            echo "=== pinggy.io log ==="
+            cat /tmp/tunnel2.log 2>/dev/null
+            exit 1
+          fi
+
+          FULL="${URL}/vnc.html?password=1234&autoconnect=true&reconnect=true&quality=3&compression=9&resize=scale"
+          echo "NOVNC_URL=$FULL" >> $GITHUB_ENV
+
+          echo ""
+          echo "╔══════════════════════════════════════════════════╗"
+          echo "║  noVNC Access                                    ║"
+          echo "║  URL : $FULL"
+          echo "║  User: admin | Pass: 1234                        ║"
+          echo "╚══════════════════════════════════════════════════╝"
+
+      - name: Run session
+        run: |
+          RAW="${{ inputs.duration }}"
+          DURATION=${RAW:-60}
+          [ "$DURATION" -lt 1 ]   && DURATION=1
+          [ "$DURATION" -gt 300 ] && DURATION=300
+
+          TOTAL_SEC=$((DURATION * 60))
+          TICK=30
+          ELAPSED=0
+
+          echo "Session: ${DURATION} min"
+          echo "Access : $NOVNC_URL"
+
+          while [ $ELAPSED -lt $TOTAL_SEC ]; do
+            sleep $TICK
+            ELAPSED=$((ELAPSED + TICK))
+            REMAIN_MIN=$(( (TOTAL_SEC - ELAPSED) / 60 ))
+            xcrun simctl spawn "$SIMULATOR_UDID" /usr/bin/true 2>/dev/null || true
+            echo "[$(date '+%H:%M:%S')] alive — ${REMAIN_MIN}m left | $NOVNC_URL"
+          done
+
+          echo "Session complete."
+
+      - name: Cleanup
+        if: always()
+        run: |
+          xcrun simctl shutdown "$SIMULATOR_UDID" 2>/dev/null || true
+          xcrun simctl delete   "$SIMULATOR_UDID" 2>/dev/null || true
+          sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart \
+            -deactivate -configure -access -off 2>/dev/null || true
